@@ -1,13 +1,14 @@
-import { App, PluginSettingTab, Setting, moment } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, moment } from "obsidian";
 
-import type ThingsLogbookPlugin from "./index";
+import type OmniFocusLogbookPlugin from "./index";
 
-export const DEFAULT_SECTION_HEADING = "## Logbook";
-export const DEFAULT_SYNC_FREQUENCY_SECONDS = 30 * 60; // Every 30 minutes
-export const DEFAULT_TAG_PREFIX = "logbook/";
+export const DEFAULT_SECTION_HEADING = "## Completed Tasks";
+export const DEFAULT_SYNC_FREQUENCY_SECONDS = 5 * 60;
+export const DEFAULT_TAG_PREFIX = "";
 export const DEFAULT_CANCELLED_MARK = "c";
 
 export interface ISettings {
+  source: "omnifocus";
   hasAcceptedDisclaimer: boolean;
   latestSyncTime: number;
 
@@ -21,7 +22,8 @@ export interface ISettings {
   canceledMark: string;
 }
 
-export const DEFAULT_SETTINGS = Object.freeze({
+export const DEFAULT_SETTINGS: Readonly<ISettings> = Object.freeze({
+  source: "omnifocus",
   hasAcceptedDisclaimer: false,
   latestSyncTime: 0,
 
@@ -35,10 +37,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   canceledMark: DEFAULT_CANCELLED_MARK
 });
 
-export class ThingsLogbookSettingsTab extends PluginSettingTab {
-  private plugin: ThingsLogbookPlugin;
+export class OmniFocusLogbookSettingsTab extends PluginSettingTab {
+  private plugin: OmniFocusLogbookPlugin;
 
-  constructor(app: App, plugin: ThingsLogbookPlugin) {
+  constructor(app: App, plugin: OmniFocusLogbookPlugin) {
     super(app, plugin);
     this.plugin = plugin;
   }
@@ -69,7 +71,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
     new Setting(this.containerEl)
       .setName("Section heading")
       .setDesc(
-        "Markdown heading to use when adding the logbook to a daily note"
+        "Markdown heading under which task entries are merged into a daily note"
       )
       .addText((textfield) => {
         textfield.setValue(this.plugin.options.sectionHeading);
@@ -94,7 +96,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
   addDoesSyncNoteBodySetting(): void {
     new Setting(this.containerEl)
       .setName("Include notes")
-      .setDesc('Includes MD notes of a task into the synced Obsidian document')
+      .setDesc('Converts rich-text notes to Markdown for tasks and child actions; attachments are omitted')
       .addToggle((toggle) => {
         toggle.setValue(this.plugin.options.doesSyncNoteBody);
         toggle.onChange(async (doesSyncNoteBody) => {
@@ -106,7 +108,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
   addDoesSyncProjectSetting(): void {
     new Setting(this.containerEl)
         .setName("Include project")
-        .setDesc("If the Things task belongs to a project, use project name as header instead of area")
+        .setDesc("If the OmniFocus task belongs to a project, use its project name as the heading instead of its folder")
         .addToggle((toggle) => {
           toggle.setValue(this.plugin.options.doesSyncProject);
           toggle.onChange(async (doesSyncProject) => {
@@ -124,6 +126,11 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
         textfield.inputEl.type = "number";
         textfield.inputEl.onblur = (e: FocusEvent) => {
           const syncInterval = Number((<HTMLInputElement>e.target).value);
+          if (!Number.isFinite(syncInterval) || syncInterval <= 0) {
+            textfield.setValue(String(this.plugin.options.syncInterval));
+            new Notice("Sync Frequency must be a positive number of seconds");
+            return;
+          }
           textfield.setValue(String(syncInterval));
           this.plugin.writeOptions({ syncInterval });
         };
@@ -134,7 +141,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
     new Setting(this.containerEl)
       .setName("Tag Prefix")
       .setDesc(
-        "Prefix added to Things tags when imported into Obsidian (e.g. #logbook/work)"
+        "Prefix added to OmniFocus tags when imported into Obsidian (e.g. #logbook/work)"
       )
       .addText((textfield) => {
         textfield.setValue(this.plugin.options.tagPrefix);
@@ -186,8 +193,14 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
           button.setClass('mod-cta');
           button.onClick(async () => {
             button.setDisabled(true);
-            await this.plugin.syncLogbook();
+            await this.plugin.tryToSyncLogbook();
             this.display();
+          });
+        })
+        .addButton(button => {
+          button.setButtonText('Sync today only');
+          button.onClick(() => {
+            this.plugin.tryToSyncToday();
           });
         })
         .addButton(button => {
@@ -200,7 +213,7 @@ export class ThingsLogbookSettingsTab extends PluginSettingTab {
         })
         .addExtraButton(component => {
           component.setIcon('lucide-info');
-          component.setTooltip('Reseting the sync history will cause Things Logbook to rewrite rewrite the Logbook to all existing daily notes.');
+          component.setTooltip('Resetting sync history refreshes matching OmniFocus entries across all historical daily notes, while retaining other entries.');
         });
   }
 }

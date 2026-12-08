@@ -11,15 +11,13 @@ import { LogbookRenderer } from "./renderer";
 import {
   DEFAULT_SETTINGS,
   ISettings,
-  ThingsLogbookSettingsTab,
+  OmniFocusLogbookSettingsTab,
 } from "./settings";
 
 import {
-  buildTasksFromSQLRecords,
-  getChecklistItemsFromThingsLogbook,
-  getTasksFromThingsLogbook,
+  getTasksFromOmniFocusLogbook,
   ITask,
-} from "./things";
+} from "./omnifocus";
 import { groupBy, isMacOS, updateSection } from "./textUtils";
 
 declare global {
@@ -28,15 +26,17 @@ declare global {
   }
 }
 
-export default class ThingsLogbookPlugin extends Plugin {
+export default class OmniFocusLogbookPlugin extends Plugin {
   public options: ISettings;
   private syncTimeoutId: number;
-  private settingsTab: ThingsLogbookSettingsTab;
+  private settingsTab: OmniFocusLogbookSettingsTab;
+  private isSyncing = false;
+  private isUnloaded = false;
 
   async onload(): Promise<void> {
     if (!isMacOS()) {
       console.info(
-        "Failed to load Things Logbook plugin. Platform not supported"
+        "Failed to load OmniFocus Logbook plugin. Platform not supported"
       );
       return;
     }
@@ -47,14 +47,19 @@ export default class ThingsLogbookPlugin extends Plugin {
     this.tryToSyncLogbook = this.tryToSyncLogbook.bind(this);
 
     this.addCommand({
-      id: "sync-things-logbook",
+      id: "sync-omnifocus-logbook",
       name: "Sync",
       callback: () => setTimeout(this.tryToSyncLogbook, 20),
+    });
+    this.addCommand({
+      id: "sync-omnifocus-logbook-today",
+      name: "Sync today only",
+      callback: () => this.tryToSyncToday(),
     });
 
     await this.loadOptions();
 
-    this.settingsTab = new ThingsLogbookSettingsTab(this.app, this);
+    this.settingsTab = new OmniFocusLogbookSettingsTab(this.app, this);
     this.addSettingTab(this.settingsTab);
 
     if (this.options.hasAcceptedDisclaimer && this.options.isSyncEnabled) {
@@ -70,16 +75,16 @@ export default class ThingsLogbookPlugin extends Plugin {
 
   async tryToSyncLogbook(): Promise<void> {
     if (this.options.hasAcceptedDisclaimer) {
-      this.syncLogbook();
+      await this.syncLogbook();
     } else {
       new ConfirmationModal(this.app, {
         cta: "Sync",
         onAccept: async () => {
           await this.writeOptions({ hasAcceptedDisclaimer: true });
-          this.syncLogbook();
+          await this.syncLogbook();
         },
         text:
-          "Enabling sync will backfill your entire Things Logbook into Obsidian. This means potentially creating or modifying hundreds of notes. Make sure to test the plugin in a test vault before continuing.",
+          "Enabling sync will backfill your OmniFocus completed and dropped task history into Obsidian. Existing historical entries are retained, but matching OmniFocus task entries, including their notes, are updated. This may create or modify hundreds of notes. Back up your vault and test in a test vault before continuing.",
         title: "Sync Now?",
       }).open();
     }
@@ -101,85 +106,117 @@ export default class ThingsLogbookPlugin extends Plugin {
           this.settingsTab.display();
         },
         text:
-          "Enabling sync will backfill your entire Things Logbook into Obsidian. This means potentially creating or modifying hundreds of notes. Make sure to test the plugin in a test vault before continuing.",
+          "Enabling sync will backfill your OmniFocus completed and dropped task history into Obsidian. Existing historical entries are retained, but matching OmniFocus task entries, including their notes, are updated. This may create or modify hundreds of notes. Back up your vault and test in a test vault before continuing.",
         title: "Sync Now?",
       }).open();
     }
   }
 
-  async syncLogbook(): Promise<void> {
-    const logbookRenderer = new LogbookRenderer(this.app, this.options);
-    const dailyNotes = getAllDailyNotes();
-    const latestSyncTime = this.options.latestSyncTime || 0;
+  tryToSyncToday(): void {
+    new ConfirmationModal(this.app, {
+      cta: "Sync today only",
+      onAccept: async () => {
+        await this.syncLogbook(true);
+      },
+      text:
+        "This updates only today's daily note using actions completed or dropped today, including their child actions and notes. Matching imported task blocks are refreshed. Other days are not modified. This does not accept the full-history disclaimer, advance normal sync history, or enable periodic syncing.",
+      title: "Sync Today's Tasks?",
+    }).open();
+  }
 
-    let taskRecords = [];
-    let checklistRecords = [];
+  async syncLogbook(todayOnly = false): Promise<void> {
+    if (this.isUnloaded || this.isSyncing || !todayOnly && !this.options.hasAcceptedDisclaimer) return;
+    this.isSyncing = true;
+    this.cancelScheduledSync();
+    const syncStartedAt = window.moment().unix();
     try {
-      taskRecords = await getTasksFromThingsLogbook(latestSyncTime);
-      checklistRecords = await getChecklistItemsFromThingsLogbook(
-        latestSyncTime
+      const logbookRenderer = new LogbookRenderer(this.app, this.options);
+      const dailyNotes = getAllDailyNotes();
+      const latestSyncTime = todayOnly ? syncStartedAt : this.options.latestSyncTime || 0;
+
+      const exported = await getTasksFromOmniFocusLogbook(latestSyncTime, this.options.doesSyncNoteBody, todayOnly);
+      if (this.isUnloaded) return;
+      const tasks = todayOnly ? exported.filter(task =>
+        window.moment.unix(task.stopDate).isSame(window.moment.unix(syncStartedAt), "day")
+      ) : exported;
+
+      const daysToTasks: Record<string, ITask[]> = groupBy(
+        tasks,
+        (task) => window.moment.unix(task.stopDate).startOf("day").format()
       );
-    } catch (err) {
-      new Notice("Things Logbook sync failed");
-      return;
-    }
 
-    const tasks: ITask[] = buildTasksFromSQLRecords(
-      taskRecords,
-      checklistRecords
-    );
+      for (const [dateStr, tasks] of Object.entries(daysToTasks)) {
+        if (this.isUnloaded) return;
+        const date = window.moment(dateStr);
 
-    const daysToTasks: Record<string, ITask[]> = groupBy(
-      tasks.filter((task) => task.stopDate),
-      (task) => window.moment.unix(task.stopDate).startOf("day").format()
-    );
+        let dailyNote = getDailyNote(date, dailyNotes);
+        if (!dailyNote) {
+          dailyNote = await createDailyNote(date);
+        }
 
-    for (const [dateStr, tasks] of Object.entries(daysToTasks)) {
-      const date = window.moment(dateStr);
-
-      let dailyNote = getDailyNote(date, dailyNotes);
-      if (!dailyNote) {
-        dailyNote = await createDailyNote(date);
+        await updateSection(
+          this.app,
+          dailyNote,
+          this.options.sectionHeading,
+          logbookRenderer.render(tasks)
+        );
       }
 
-      await updateSection(
-        this.app,
-        dailyNote,
-        this.options.sectionHeading,
-        logbookRenderer.render(tasks)
-      );
+      if (!todayOnly) await this.writeOptions({ latestSyncTime: syncStartedAt });
+      new Notice(todayOnly ?
+        tasks.length ? "OmniFocus Logbook: today's sync complete" :
+          "OmniFocus Logbook: no completed or dropped actions found for today" :
+        "OmniFocus Logbook sync complete");
+    } catch (err) {
+      console.error("[OmniFocus Logbook] Sync failed", err);
+      new Notice(`OmniFocus Logbook sync failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      this.isSyncing = false;
+      this.scheduleNextSync(true);
     }
+  }
 
-    new Notice("Things Logbook sync complete");
-    this.writeOptions({ latestSyncTime: window.moment().unix() });
-    this.scheduleNextSync();
+  onunload(): void {
+    this.isUnloaded = true;
+    this.cancelScheduledSync();
   }
 
   cancelScheduledSync(): void {
     if (this.syncTimeoutId !== undefined) {
       window.clearTimeout(this.syncTimeoutId);
+      this.syncTimeoutId = undefined;
     }
   }
 
-  scheduleNextSync(): void {
+  scheduleNextSync(afterAttempt = false): void {
     const now = window.moment().unix();
 
     this.cancelScheduledSync();
-    if (!this.options.isSyncEnabled || !this.options.syncInterval) {
-      console.debug("[Things Logbook] scheduling skipped, no syncInterval set");
+    if (this.isUnloaded || this.isSyncing || !this.options.hasAcceptedDisclaimer ||
+        !this.options.isSyncEnabled || !Number.isFinite(this.options.syncInterval) ||
+        this.options.syncInterval <= 0) {
+      console.debug("[OmniFocus Logbook] scheduling skipped, no syncInterval set");
       return;
     }
 
     const { latestSyncTime, syncInterval } = this.options;
-    const syncIntervalMs = syncInterval * 1000;
-    const nextSync = Math.max(latestSyncTime + syncIntervalMs - now, 20);
+    const nextSync = afterAttempt ? syncInterval * 1000 :
+      Math.max((latestSyncTime + syncInterval - now) * 1000, 20);
 
-    console.debug(`[Things Logbook] next sync scheduled in ${nextSync}ms`);
+    console.debug(`[OmniFocus Logbook] next sync scheduled in ${nextSync}ms`);
     this.syncTimeoutId = window.setTimeout(this.syncLogbook, nextSync);
   }
 
   async loadOptions(): Promise<void> {
-    this.options = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
+    const savedOptions = await this.loadData();
+    this.options = Object.assign({}, DEFAULT_SETTINGS, savedOptions);
+    if (savedOptions?.source !== "omnifocus") {
+      this.options.source = "omnifocus";
+      this.options.latestSyncTime = 0;
+      this.options.hasAcceptedDisclaimer = false;
+      this.options.isSyncEnabled = false;
+      await this.saveData(this.options);
+    }
     if (!this.options.hasAcceptedDisclaimer) {
       // In case the user quits before accepting sync modal,
       // this keep the settings in sync
@@ -188,7 +225,9 @@ export default class ThingsLogbookPlugin extends Plugin {
   }
 
   async writeOptions(diff: Partial<ISettings>): Promise<void> {
-    this.options = Object.assign(this.options, diff);
+    const options = Object.assign({}, this.options, diff);
+    await this.saveData(options);
+    this.options = options;
 
     // Sync toggled on/off
     if (diff.isSyncEnabled !== undefined) {
@@ -201,7 +240,5 @@ export default class ThingsLogbookPlugin extends Plugin {
       // reschedule if interval changed
       this.tryToScheduleSync();
     }
-
-    await this.saveData(this.options);
   }
 }

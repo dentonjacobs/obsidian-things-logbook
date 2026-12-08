@@ -1,5 +1,6 @@
 import type { App, TFile } from "obsidian";
 import { getEditorForFile } from "./fileUtils";
+import { mergeLogbookContent } from "./logbook";
 
 export function getHeadingLevel(line = ""): number | null {
   const heading = line.match(/^(#{1,6})\s+\S/);
@@ -28,7 +29,7 @@ export function groupBy<T>(
     acc[val] = acc[val] || [];
     acc[val].push(elem);
     return acc;
-  }, {} as Record<string | number, T[]>);
+  }, Object.create(null) as Record<string | number, T[]>);
 }
 
 export function isMacOS(): boolean {
@@ -42,19 +43,32 @@ export async function updateSection(
   sectionContents: string
 ): Promise<void> {
   const headingLevel = getHeadingLevel(heading);
+  if (!headingLevel) {
+    throw new Error("The logbook section heading must be a Markdown heading");
+  }
 
   const { vault } = app;
-  const fileContents = await vault.read(file);
+  const editor = getEditorForFile(app, file);
+  const fileContents = editor ? editor.getValue() : await vault.read(file);
   const fileLines = fileContents.split("\n");
 
   let logbookSectionLineNum = -1;
   let nextSectionLineNum = -1;
+  let fence = "";
 
   for (let i = 0; i < fileLines.length; i++) {
-    if (fileLines[i].trim() === heading) {
+    const fenceMatch = fileLines[i].match(/^[ \t]*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      if (!fence) fence = fenceMatch[1];
+      else if (fenceMatch[1][0] === fence[0] && fenceMatch[1].length >= fence.length &&
+          fileLines[i].slice(fenceMatch[0].length).trim() === "") fence = "";
+      continue;
+    }
+    if (fence) continue;
+    if (fileLines[i] === heading) {
       logbookSectionLineNum = i;
     } else if (logbookSectionLineNum !== -1) {
-      const currLevel = getHeadingLevel(fileLines[i]);
+      const currLevel = /^\S/.test(fileLines[i]) ? getHeadingLevel(fileLines[i]) : null;
       if (currLevel && currLevel <= headingLevel) {
         nextSectionLineNum = i;
         break;
@@ -62,7 +76,14 @@ export async function updateSection(
     }
   }
 
-  const editor = getEditorForFile(app, file);
+  const mergedContent = mergeLogbookContent(
+    logbookSectionLineNum !== -1
+      ? fileLines.slice(logbookSectionLineNum + 1, nextSectionLineNum !== -1 ? nextSectionLineNum : fileLines.length).join("\n")
+      : "",
+    sectionContents,
+    heading
+  );
+
   if (editor) {
     // if the "## Logbook" header exists, we just replace the
     // section. If it doesn't, we need to append it to the end
@@ -71,13 +92,13 @@ export async function updateSection(
       const from = { line: logbookSectionLineNum, ch: 0 };
       const to =
         nextSectionLineNum !== -1
-          ? { line: nextSectionLineNum - 1, ch: 0 }
-          : { line: fileLines.length, ch: 0 };
-      editor.replaceRange(`${sectionContents}\n`, from, to);
+          ? { line: nextSectionLineNum, ch: 0 }
+          : { line: fileLines.length - 1, ch: fileLines[fileLines.length - 1].length };
+      editor.replaceRange(`${mergedContent}\n`, from, to);
       return;
     } else {
-      const pos = { line: fileLines.length, ch: 0 };
-      editor.replaceRange(`\n\n${sectionContents}`, pos, pos);
+      const pos = { line: fileLines.length - 1, ch: fileLines[fileLines.length - 1].length };
+      editor.replaceRange(`\n\n${mergedContent}`, pos, pos);
       return;
     }
   }
@@ -91,10 +112,10 @@ export async function updateSection(
 
     return vault.modify(
       file,
-      [...prefix, sectionContents, ...suffix].join("\n")
+      [...prefix, mergedContent, ...suffix].join("\n")
     );
   } else {
     // Section does not exist, append to end of file.
-    return vault.modify(file, [...fileLines, "", sectionContents].join("\n"));
+    return vault.modify(file, [...fileLines, "", mergedContent].join("\n"));
   }
 }

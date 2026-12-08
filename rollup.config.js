@@ -10,7 +10,7 @@ export default {
     file: "main.js",
     exports: "default",
   },
-  external: ["obsidian", "fs", "os", "path"],
+  external: ["obsidian", "child_process"],
   plugins: [
     typescript({ sourceMap: env.env === "DEV" }),
     resolve({

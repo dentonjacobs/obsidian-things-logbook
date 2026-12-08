@@ -1,6 +1,6 @@
 import { App } from "obsidian";
 import { ISettings } from "./settings";
-import { ISubTask, ITask } from "./things";
+import { ISubTask, ITask } from "./omnifocus";
 import { getHeadingLevel, getTab, groupBy, toHeading } from "./textUtils";
 
 export class LogbookRenderer {
@@ -25,31 +25,30 @@ export class LogbookRenderer {
       .map((tag) => `#${prefix}${tag}`)
       .join(" ");
 
-    const taskTitle = `[${task.title}](things:///show?id=${task.uuid}) ${tags}`.trimEnd()
+    const taskTitle = `[${task.title}](omnifocus:///task/${encodeURIComponent(task.uuid)}) ${tags}`.trimEnd()
 
-    const notes = this.settings.doesSyncNoteBody
-      ? String(task.notes || "")
-        .trimEnd()
-        .split("\n")
-        .filter((line) => !!line)
-        .map((noteLine) => `${tab}${noteLine}`)
-      : ""
+    const renderNotes = (notes: string, depth: number): string[] =>
+      this.settings.doesSyncNoteBody && notes
+        ? notes.trimEnd().split("\n").map(line => line ? `${tab.repeat(depth)}${line}` : "")
+        : [];
+
+    const renderSubtask = (subtask: ISubTask, depth: number): string[] => [
+      `${tab.repeat(depth)}- [${subtask.cancelled ? this.settings.canceledMark : subtask.completed ? "x" : " "}] [${subtask.title}](omnifocus:///task/${encodeURIComponent(subtask.uuid)})`,
+      ...renderNotes(subtask.notes, depth + 1),
+      ...subtask.subtasks.flatMap(child => renderSubtask(child, depth + 1)),
+    ];
 
     return [
       `- [${task.cancelled ? this.settings.canceledMark : 'x'}] ${taskTitle}`,
-      ...notes,
-      ...task.subtasks.map(
-        (subtask: ISubTask) =>
-          `${tab}- [${subtask.completed ? "x" : " "}] ${subtask.title}`
-      ),
+      ...renderNotes(task.notes, 1),
+      ...task.subtasks.flatMap(subtask => renderSubtask(subtask, 1)),
     ]
-      .filter((line) => !!line)
       .join("\n");
   }
 
   public render(tasks: ITask[]): string {
     const { sectionHeading, doesSyncProject, doesAddNewlineBeforeHeadings } = this.settings;
-    const headings = groupBy<ITask>(tasks, (task) => task.area || (doesSyncProject ? task.project : "") || "");
+    const headings = groupBy<ITask>(tasks, (task) => (doesSyncProject ? task.project : "") || task.area || "");
     const headingLevel = getHeadingLevel(sectionHeading);
 
     const output = [sectionHeading];
